@@ -3,3 +3,9 @@ node_modules/
 data/*.db*
 next-env.d.ts
 *.tsbuildinfo
+
+
+.env.local
+.env.development.local
+.env.test.local
+.env.production.local
