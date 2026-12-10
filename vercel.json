@@ -1,0 +1,19 @@
+{
+  "$schema": "https://openapi.vercel.sh/vercel.json",
+  "regions": ["sin1"],
+  "functions": {
+    "src/app/api/ask/route.ts": {
+      "supportsCancellation": true
+    },
+    "src/app/api/cleanup/route.ts": {
+      "experimentalTriggers": [{ "type": "schedule/v1beta" }]
+    }
+  },
+  "schedules": {
+    "cleanup": {
+      "schedule": "0 3 * * *",
+      "timezone": "Asia/Kolkata",
+      "function": "api/cleanup"
+    }
+  }
+}
