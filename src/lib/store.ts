@@ -1,14 +1,15 @@
-import { createRequire } from "node:module";
-import { mkdirSync } from "node:fs";
-import { dirname, join } from "node:path";
-import { randomBytes } from "node:crypto";
-import type { DatabaseSync } from "node:sqlite";
+import { createHash, randomBytes } from "node:crypto";
+import { and, asc, count, desc, eq, lt, sql } from "drizzle-orm";
+import type { PgAsyncDatabase } from "drizzle-orm/pg-core";
 import { z } from "zod";
+import { answers, projects, sources, workspaces } from "../db/schema";
 import { SAMPLE_PROJECT, SAMPLE_SOURCES } from "./samples";
 import type { Answer, Source } from "./types";
 
-const sqlite = createRequire(import.meta.url)("node:sqlite") as typeof import("node:sqlite");
-export type Db = DatabaseSync;
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+export type Db = PgAsyncDatabase<any, any, any>;
+type Tx = Parameters<Parameters<Db["transaction"]>[0]>[0];
+type Q = Db | Tx;
 
 export class StoreError extends Error {
   constructor(
@@ -40,6 +41,11 @@ export interface StoredAnswer extends Answer {
 
 export const MAX_SOURCE_CHARS = 60_000;
 export const MAX_SOURCES = 12;
+/** Caps that keep one visitor's workspace from growing without bound in the public demo. */
+export const MAX_PROJECTS = 20;
+export const MAX_ANSWERS = 100;
+/** Workspaces nobody has opened for this long are deleted by the daily cleanup. */
+export const WORKSPACE_TTL_DAYS = 7;
 
 export const SourceInput = z.object({
   title: z.string().trim().min(1, "Give the source a title.").max(160),
@@ -58,136 +64,136 @@ export const ProjectInput = z.object({
   brief: z.string().trim().max(600).default(""),
 });
 
-export function openDb(path: string): Db {
-  if (path !== ":memory:") mkdirSync(dirname(path), { recursive: true });
-  const db = new sqlite.DatabaseSync(path);
-  db.exec(`PRAGMA journal_mode = WAL;
-    PRAGMA foreign_keys = ON;
-    CREATE TABLE IF NOT EXISTS projects (
-      id TEXT PRIMARY KEY,
-      title TEXT NOT NULL,
-      brief TEXT NOT NULL,
-      questions TEXT NOT NULL,
-      sample INTEGER NOT NULL DEFAULT 0,
-      created_at TEXT NOT NULL
-    );
-    CREATE TABLE IF NOT EXISTS sources (
-      id TEXT PRIMARY KEY,
-      project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
-      title TEXT NOT NULL,
-      kind TEXT NOT NULL,
-      author TEXT NOT NULL,
-      date TEXT NOT NULL,
-      url TEXT,
-      text TEXT NOT NULL,
-      added_at TEXT NOT NULL
-    );
-    CREATE TABLE IF NOT EXISTS answers (
-      id TEXT PRIMARY KEY,
-      project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
-      data TEXT NOT NULL,
-      pinned INTEGER NOT NULL DEFAULT 0,
-      pinned_at TEXT,
-      created_at TEXT NOT NULL
-    );
-    CREATE INDEX IF NOT EXISTS sources_project ON sources(project_id, added_at);
-    CREATE INDEX IF NOT EXISTS answers_project ON answers(project_id, created_at);`);
-  return db;
-}
-
-let shared: Db | null = null;
-export const db = () => (shared ??= openDb(process.env.SCRIBE_DB ?? join(process.cwd(), "data", "scribe.db")));
-
 export const newId = (n = 9) => randomBytes(n).toString("base64url");
+const hash = (s: string) => createHash("sha256").update(s).digest("hex");
+const iso = (d: Date | string | null) => (d instanceof Date ? d.toISOString() : String(d ?? ""));
 
-const projectRow = (r: Record<string, unknown>): Project => ({
-  id: String(r.id),
-  title: String(r.title),
-  brief: String(r.brief),
-  questions: JSON.parse(String(r.questions)) as string[],
-  sample: Number(r.sample) === 1,
-  createdAt: String(r.created_at),
-});
+type ProjectRow = typeof projects.$inferSelect;
+type SourceRow = typeof sources.$inferSelect;
+type AnswerRow = typeof answers.$inferSelect;
 
-const sourceRow = (r: Record<string, unknown>): Source => ({
-  id: String(r.id),
-  projectId: String(r.project_id),
-  title: String(r.title),
-  kind: String(r.kind),
-  author: String(r.author),
-  date: String(r.date),
-  url: r.url == null ? null : String(r.url),
-  text: String(r.text),
-  addedAt: String(r.added_at),
-});
+const projectOut = (r: ProjectRow): Project => ({ id: r.id, title: r.title, brief: r.brief, questions: r.questions, sample: r.sample, createdAt: iso(r.createdAt) });
+const sourceOut = (r: SourceRow): Source => ({ id: r.id, projectId: r.projectId, title: r.title, kind: r.kind, author: r.author, date: r.date, url: r.url, text: r.text, addedAt: iso(r.addedAt) });
+const answerOut = (r: AnswerRow): StoredAnswer => ({ ...(r.data as Answer), pinned: r.pinned });
 
-const answerRow = (r: Record<string, unknown>): StoredAnswer => ({ ...(JSON.parse(String(r.data)) as Answer), pinned: Number(r.pinned) === 1 });
+// ---------- Workspaces ----------
 
-/** Creates the sample project the first time there are no projects at all. */
-export function ensureSample(d: Db, now = new Date()): void {
-  const n = d.prepare("SELECT COUNT(*) AS n FROM projects").get() as { n: number };
-  if (Number(n.n) > 0) return;
-  createSampleProject(d, now);
+/**
+ * Makes sure the browser's workspace exists and marks it as seen. A new
+ * workspace gets its own copy of the sample project. Returns whether it was
+ * created, so the caller can apply the "new workspaces per network" limit
+ * before calling with `create: true`.
+ */
+export async function touchWorkspace(d: Db, ws: string, now = new Date()): Promise<boolean> {
+  const updated = await d.update(workspaces).set({ lastSeenAt: now }).where(eq(workspaces.id, ws)).returning({ id: workspaces.id });
+  return updated.length > 0;
 }
 
-export function createSampleProject(d: Db, now = new Date()): Project {
-  const p = createProject(d, { title: SAMPLE_PROJECT.title, brief: SAMPLE_PROJECT.brief }, now, SAMPLE_PROJECT.questions, true);
-  SAMPLE_SOURCES.forEach((s, i) => addSource(d, p.id, { ...s, url: null }, new Date(now.getTime() + i)));
+export async function createWorkspace(d: Db, ws: string, now = new Date()): Promise<void> {
+  await d.transaction(async (tx) => {
+    const made = await tx.insert(workspaces).values({ id: ws, createdAt: now, lastSeenAt: now }).onConflictDoNothing().returning({ id: workspaces.id });
+    if (made.length) await createSampleProject(tx, ws, now);
+  });
+}
+
+/** Deletes everything in a workspace and gives it a fresh sample project. */
+export async function resetWorkspace(d: Db, ws: string, now = new Date()): Promise<void> {
+  await d.transaction(async (tx) => {
+    await tx.delete(projects).where(eq(projects.workspaceId, ws));
+    await createSampleProject(tx, ws, now);
+  });
+}
+
+/** Removes idle workspaces (with everything in them) and expired rate-limit counters. Safe to run repeatedly. */
+export async function cleanup(d: Db, now = new Date()): Promise<{ workspaces: number }> {
+  const cutoff = new Date(now.getTime() - WORKSPACE_TTL_DAYS * 86_400_000);
+  const gone = await d.delete(workspaces).where(lt(workspaces.lastSeenAt, cutoff)).returning({ id: workspaces.id });
+  await d.execute(sql`DELETE FROM rate_limits WHERE expires_at < ${now.toISOString()}`);
+  return { workspaces: gone.length };
+}
+
+// ---------- Projects ----------
+
+export async function createSampleProject(d: Q, ws: string, now = new Date()): Promise<Project> {
+  const p = await insertProject(d, ws, { title: SAMPLE_PROJECT.title, brief: SAMPLE_PROJECT.brief }, now, SAMPLE_PROJECT.questions, true);
+  for (const [i, s] of SAMPLE_SOURCES.entries()) await insertSource(d, p.id, { ...s, url: null }, new Date(now.getTime() + i));
   return p;
 }
 
-export function createProject(d: Db, input: unknown, now = new Date(), questions: string[] = [], sample = false): Project {
+export async function createProject(d: Db, ws: string, input: unknown, now = new Date()): Promise<Project> {
+  const [n] = await d.select({ n: count() }).from(projects).where(eq(projects.workspaceId, ws));
+  if (Number(n?.n ?? 0) >= MAX_PROJECTS) throw new StoreError(409, "too_many_projects", `A workspace can hold up to ${MAX_PROJECTS} projects. Delete one first.`);
+  return insertProject(d, ws, input, now);
+}
+
+async function insertProject(d: Q, ws: string, input: unknown, now: Date, questions: string[] = [], sample = false): Promise<Project> {
   const parsed = ProjectInput.safeParse(input);
   if (!parsed.success) throw new StoreError(400, "invalid_project", parsed.error.issues[0]?.message ?? "Invalid project.");
-  const id = newId();
-  d.prepare("INSERT INTO projects (id, title, brief, questions, sample, created_at) VALUES (?, ?, ?, ?, ?, ?)").run(id, parsed.data.title, parsed.data.brief, JSON.stringify(questions), sample ? 1 : 0, now.toISOString());
-  return getProject(d, id);
+  const [row] = await d
+    .insert(projects)
+    .values({ id: newId(), workspaceId: ws, title: parsed.data.title, brief: parsed.data.brief, questions, sample, createdAt: now })
+    .returning();
+  return projectOut(row!);
 }
 
-export function listProjects(d: Db): ProjectSummary[] {
-  const rows = d
-    .prepare(
-      `SELECT p.*, (SELECT COUNT(*) FROM sources s WHERE s.project_id = p.id) AS source_count,
-              (SELECT COUNT(*) FROM answers a WHERE a.project_id = p.id) AS answer_count
-       FROM projects p ORDER BY p.created_at DESC`,
-    )
-    .all() as Array<Record<string, unknown>>;
-  return rows.map((r) => ({ ...projectRow(r), sourceCount: Number(r.source_count), answerCount: Number(r.answer_count) }));
+export async function listProjects(d: Db, ws: string): Promise<ProjectSummary[]> {
+  const rows = await d
+    .select({
+      p: projects,
+      sourceCount: sql<number>`(SELECT COUNT(*) FROM sources s WHERE s.project_id = "projects"."id")`,
+      answerCount: sql<number>`(SELECT COUNT(*) FROM answers a WHERE a.project_id = "projects"."id")`,
+    })
+    .from(projects)
+    .where(eq(projects.workspaceId, ws))
+    .orderBy(desc(projects.createdAt));
+  return rows.map((r) => ({ ...projectOut(r.p), sourceCount: Number(r.sourceCount), answerCount: Number(r.answerCount) }));
 }
 
-export function getProject(d: Db, id: string): Project {
-  const r = d.prepare("SELECT * FROM projects WHERE id = ?").get(id) as Record<string, unknown> | undefined;
+export async function getProject(d: Q, ws: string, id: string): Promise<Project> {
+  const [r] = await d.select().from(projects).where(and(eq(projects.id, id), eq(projects.workspaceId, ws)));
   if (!r) throw new StoreError(404, "project_not_found", "That project doesn't exist.");
-  return projectRow(r);
+  return projectOut(r);
 }
 
-export function deleteProject(d: Db, id: string): void {
-  getProject(d, id);
-  d.prepare("DELETE FROM projects WHERE id = ?").run(id);
+export async function deleteProject(d: Db, ws: string, id: string): Promise<void> {
+  const gone = await d.delete(projects).where(and(eq(projects.id, id), eq(projects.workspaceId, ws))).returning({ id: projects.id });
+  if (!gone.length) throw new StoreError(404, "project_not_found", "That project doesn't exist.");
 }
 
-export function listSources(d: Db, projectId: string): Source[] {
-  return (d.prepare("SELECT * FROM sources WHERE project_id = ? ORDER BY added_at").all(projectId) as Array<Record<string, unknown>>).map(sourceRow);
+// ---------- Sources ----------
+
+export async function listSources(d: Db, ws: string, projectId: string): Promise<Source[]> {
+  await getProject(d, ws, projectId);
+  const rows = await d.select().from(sources).where(eq(sources.projectId, projectId)).orderBy(asc(sources.addedAt));
+  return rows.map(sourceOut);
 }
 
-export function addSource(d: Db, projectId: string, input: unknown, now = new Date()): Source {
-  getProject(d, projectId);
+/**
+ * Adds a source. The project row is locked for the count check, so two
+ * concurrent adds can't take a project past the limit; the unique text hash
+ * catches concurrent duplicates.
+ */
+export async function addSource(d: Db, ws: string, projectId: string, input: unknown, now = new Date()): Promise<Source> {
+  return d.transaction(async (tx) => {
+    const [p] = await tx.select({ id: projects.id }).from(projects).where(and(eq(projects.id, projectId), eq(projects.workspaceId, ws))).for("update");
+    if (!p) throw new StoreError(404, "project_not_found", "That project doesn't exist.");
+    const [n] = await tx.select({ n: count() }).from(sources).where(eq(sources.projectId, projectId));
+    if (Number(n?.n ?? 0) >= MAX_SOURCES) throw new StoreError(409, "too_many_sources", `A project can hold up to ${MAX_SOURCES} sources. Remove one first.`);
+    return insertSource(tx, projectId, input, now);
+  });
+}
+
+async function insertSource(d: Q, projectId: string, input: unknown, now: Date): Promise<Source> {
   const parsed = SourceInput.safeParse(input);
   if (!parsed.success) throw new StoreError(400, "invalid_source", parsed.error.issues[0]?.message ?? "Invalid source.");
-  const count = d.prepare("SELECT COUNT(*) AS n FROM sources WHERE project_id = ?").get(projectId) as { n: number };
-  if (Number(count.n) >= MAX_SOURCES) throw new StoreError(409, "too_many_sources", `A project can hold up to ${MAX_SOURCES} sources. Remove one first.`);
   const s = parsed.data;
-  const dupe = d.prepare("SELECT id FROM sources WHERE project_id = ? AND text = ?").get(projectId, s.text);
-  if (dupe) throw new StoreError(409, "duplicate_source", "That source is already in this project.");
-  const id = newId();
-  d.prepare("INSERT INTO sources (id, project_id, title, kind, author, date, url, text, added_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)").run(id, projectId, s.title, s.kind || "Document", s.author, s.date, s.url, s.text, now.toISOString());
-  return getSource(d, id);
-}
-
-export function getSource(d: Db, id: string): Source {
-  const r = d.prepare("SELECT * FROM sources WHERE id = ?").get(id) as Record<string, unknown> | undefined;
-  if (!r) throw new StoreError(404, "source_not_found", "That source doesn't exist.");
-  return sourceRow(r);
+  const [row] = await d
+    .insert(sources)
+    .values({ id: newId(), projectId, title: s.title, kind: s.kind || "Document", author: s.author, date: s.date, url: s.url, text: s.text, textHash: hash(s.text), addedAt: now })
+    .onConflictDoNothing()
+    .returning();
+  if (!row) throw new StoreError(409, "duplicate_source", "That source is already in this project.");
+  return sourceOut(row);
 }
 
 /**
@@ -195,34 +201,60 @@ export function getSource(d: Db, id: string): Source {
  * quote, so the answer still reads correctly, and the interface marks the
  * citation as pointing at a removed source.
  */
-export function removeSource(d: Db, id: string): void {
-  getSource(d, id);
-  d.prepare("DELETE FROM sources WHERE id = ?").run(id);
+export async function removeSource(d: Db, ws: string, id: string): Promise<void> {
+  const gone = await d
+    .delete(sources)
+    .where(and(eq(sources.id, id), sql`${sources.projectId} IN (SELECT id FROM ${projects} WHERE workspace_id = ${ws})`))
+    .returning({ id: sources.id });
+  if (!gone.length) throw new StoreError(404, "source_not_found", "That source doesn't exist.");
 }
 
-export function saveAnswer(d: Db, a: Answer): StoredAnswer {
-  d.prepare("INSERT INTO answers (id, project_id, data, pinned, created_at) VALUES (?, ?, ?, 0, ?)").run(a.id, a.projectId, JSON.stringify(a), a.createdAt);
+// ---------- Answers ----------
+
+/** Checks a new question may be asked in this project (it exists here and isn't full). */
+export async function assertCanAnswer(d: Db, ws: string, projectId: string): Promise<void> {
+  await getProject(d, ws, projectId);
+  const [n] = await d.select({ n: count() }).from(answers).where(eq(answers.projectId, projectId));
+  if (Number(n?.n ?? 0) >= MAX_ANSWERS) throw new StoreError(409, "too_many_answers", `A project can hold up to ${MAX_ANSWERS} answers. Remove some first.`);
+}
+
+export async function saveAnswer(d: Db, a: Answer): Promise<StoredAnswer> {
+  await d.insert(answers).values({ id: a.id, projectId: a.projectId, data: a, pinned: false, createdAt: new Date(a.createdAt) });
   return { ...a, pinned: false };
 }
 
-export function listAnswers(d: Db, projectId: string): StoredAnswer[] {
-  return (d.prepare("SELECT * FROM answers WHERE project_id = ? ORDER BY created_at").all(projectId) as Array<Record<string, unknown>>).map(answerRow);
+export async function listAnswers(d: Db, ws: string, projectId: string): Promise<StoredAnswer[]> {
+  await getProject(d, ws, projectId);
+  const rows = await d.select().from(answers).where(eq(answers.projectId, projectId)).orderBy(asc(answers.createdAt));
+  return rows.map(answerOut);
 }
 
-export function setPinned(d: Db, id: string, pinned: boolean, now = new Date()): StoredAnswer {
-  const r = d.prepare("SELECT * FROM answers WHERE id = ?").get(id) as Record<string, unknown> | undefined;
+const inWorkspace = (ws: string) => sql`${answers.projectId} IN (SELECT id FROM ${projects} WHERE workspace_id = ${ws})`;
+
+export async function getAnswer(d: Db, ws: string, id: string): Promise<StoredAnswer> {
+  const [r] = await d.select().from(answers).where(and(eq(answers.id, id), inWorkspace(ws)));
   if (!r) throw new StoreError(404, "answer_not_found", "That answer doesn't exist.");
-  const a = answerRow(r);
+  return answerOut(r);
+}
+
+export async function setPinned(d: Db, ws: string, id: string, pinned: boolean, now = new Date()): Promise<StoredAnswer> {
+  const a = await getAnswer(d, ws, id);
   if (pinned && a.status !== "complete") throw new StoreError(409, "not_pinnable", "Only complete answers can go in the report.");
-  d.prepare("UPDATE answers SET pinned = ?, pinned_at = ? WHERE id = ?").run(pinned ? 1 : 0, pinned ? now.toISOString() : null, id);
+  await d.update(answers).set({ pinned, pinnedAt: pinned ? now : null }).where(eq(answers.id, id));
   return { ...a, pinned };
 }
 
-export function deleteAnswer(d: Db, id: string): void {
-  d.prepare("DELETE FROM answers WHERE id = ?").run(id);
+export async function deleteAnswer(d: Db, ws: string, id: string): Promise<void> {
+  await d.delete(answers).where(and(eq(answers.id, id), inWorkspace(ws)));
 }
 
 /** Pinned answers, in the order they were pinned: that's the report. */
-export function reportAnswers(d: Db, projectId: string): StoredAnswer[] {
-  return (d.prepare("SELECT * FROM answers WHERE project_id = ? AND pinned = 1 ORDER BY pinned_at").all(projectId) as Array<Record<string, unknown>>).map(answerRow);
+export async function reportAnswers(d: Db, ws: string, projectId: string): Promise<StoredAnswer[]> {
+  await getProject(d, ws, projectId);
+  const rows = await d
+    .select()
+    .from(answers)
+    .where(and(eq(answers.projectId, projectId), eq(answers.pinned, true)))
+    .orderBy(asc(answers.pinnedAt));
+  return rows.map(answerOut);
 }
