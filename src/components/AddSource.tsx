@@ -39,6 +39,16 @@ export function AddSource({ projectId, onAdded, onClose }: Props) {
     }
   }
 
+  /** Arrow keys move between the two tabs, as a tablist should. */
+  function onTabKey(e: React.KeyboardEvent) {
+    if (e.key !== "ArrowLeft" && e.key !== "ArrowRight" && e.key !== "Home" && e.key !== "End") return;
+    e.preventDefault();
+    const next = tab === "paste" ? "url" : "paste";
+    const to = e.key === "Home" ? "paste" : e.key === "End" ? "url" : next;
+    setTab(to);
+    document.getElementById(`tab-${to}`)?.focus();
+  }
+
   async function pickFile(f: File | undefined) {
     if (!f) return;
     setError(null);
@@ -63,15 +73,15 @@ export function AddSource({ projectId, onAdded, onClose }: Props) {
           <Icon name="close" />
         </button>
       </header>
-      <div className="tabs" role="tablist" aria-label="How to add it">
-        <button type="button" role="tab" aria-selected={tab === "paste"} onClick={() => setTab("paste")}>
+      <div className="tabs" role="tablist" aria-label="How to add it" onKeyDown={onTabKey}>
+        <button type="button" role="tab" id="tab-paste" aria-controls="panel-add" aria-selected={tab === "paste"} tabIndex={tab === "paste" ? 0 : -1} onClick={() => setTab("paste")}>
           <Icon name="doc" /> Paste or upload text
         </button>
-        <button type="button" role="tab" aria-selected={tab === "url"} onClick={() => setTab("url")}>
+        <button type="button" role="tab" id="tab-url" aria-controls="panel-add" aria-selected={tab === "url"} tabIndex={tab === "url" ? 0 : -1} onClick={() => setTab("url")}>
           <Icon name="link" /> Web page
         </button>
       </div>
-      <form onSubmit={submit} className="add-form">
+      <form onSubmit={submit} className="add-form" role="tabpanel" id="panel-add" aria-labelledby={tab === "paste" ? "tab-paste" : "tab-url"}>
         {tab === "paste" ? (
           <>
             <label className="field">
@@ -119,7 +129,7 @@ export function AddSource({ projectId, onAdded, onClose }: Props) {
               <span>Web address</span>
               <input type="url" value={url} onChange={(e) => setUrl(e.target.value)} required placeholder="https://" inputMode="url" />
             </label>
-            <p className="fine">Scribe keeps the page&rsquo;s main text. Pages behind a login, PDFs and addresses on a private network can&rsquo;t be imported.</p>
+            <p className="fine">Scribe keeps the page&rsquo;s main text. Pages behind a login, PDFs and addresses on a private network can&rsquo;t be imported. The public demo limits imports per hour.</p>
           </>
         )}
         {error && (

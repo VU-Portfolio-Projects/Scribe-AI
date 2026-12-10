@@ -5,9 +5,9 @@ export default function NotFound() {
     <main className="lost">
       <p className="wordmark">Scribe</p>
       <h1>That project isn&rsquo;t here.</h1>
-      <p>It may have been deleted, or the link is incomplete.</p>
+      <p>It may have been deleted, the link may be incomplete, or it belongs to another browser: projects are private to the browser that made them.</p>
       <Link href="/" className="btn">
-        See all projects
+        See your projects
       </Link>
     </main>
   );

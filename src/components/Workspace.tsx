@@ -1,6 +1,6 @@
 "use client";
 import Link from "next/link";
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { ApiError, api, readEvents } from "@/lib/client";
 import { apply } from "@/lib/run";
 import type { Project, StoredAnswer } from "@/lib/store";
@@ -34,7 +34,9 @@ export function Workspace({ project, initialSources, initialAnswers, mode }: Pro
   const [confirmRemove, setConfirmRemove] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const [announce, setAnnounce] = useState("");
-  const [demoDismissed, setDemoDismissed] = useState(false);
+  const [dismissedNow, setDemoDismissed] = useState(false);
+  const dismissedBefore = useSyncExternalStore(noSubscribe, readDemoNoteHidden, () => false);
+  const demoDismissed = dismissedNow || dismissedBefore;
   const ctl = useRef<AbortController | null>(null);
   const convo = useRef<HTMLDivElement>(null);
   const stick = useRef(true);
@@ -48,13 +50,6 @@ export function Workspace({ project, initialSources, initialAnswers, mode }: Pro
     [sources],
   );
 
-  useEffect(() => {
-    try {
-      setDemoDismissed(localStorage.getItem("scribe:demo-note") === "hidden");
-    } catch {
-      /* storage unavailable: show the note */
-    }
-  }, []);
 
   // Follow the stream, unless the reader has scrolled up to read something.
   useEffect(() => {
@@ -62,9 +57,9 @@ export function Workspace({ project, initialSources, initialAnswers, mode }: Pro
     if (el && stick.current) el.scrollTop = el.scrollHeight;
   }, [live, answers.length]);
 
-  const flash = (msg: string) => {
+  const flash = (msg: string, ms = 4000) => {
     setNotice(msg);
-    setTimeout(() => setNotice((n) => (n === msg ? null : n)), 4000);
+    setTimeout(() => setNotice((n) => (n === msg ? null : n)), Math.max(ms, msg.length * 60));
   };
 
   async function ask(q: string) {
@@ -130,8 +125,7 @@ export function Workspace({ project, initialSources, initialAnswers, mode }: Pro
     setLive((cur) => (cur ? { ...cur, status: "stopped" } : cur));
     for (let i = 0; i < 6 && id; i++) {
       await new Promise((r) => setTimeout(r, 250 + i * 150));
-      const data = await api<{ answers: StoredAnswer[] }>(`/api/projects/${project.id}`).catch(() => null);
-      const saved = data?.answers.find((a) => a.id === id);
+      const saved = await api<StoredAnswer>(`/api/answers/${id}`).catch(() => null);
       if (saved) {
         setAnswers((xs) => [...xs, toView(saved)]);
         setLive(null);
@@ -144,9 +138,47 @@ export function Workspace({ project, initialSources, initialAnswers, mode }: Pro
 
   const stop = () => ctl.current?.abort();
 
+  // Esc stops an answer first; otherwise it closes the open panel or the sources drawer.
+
+  // The sources drawer on small screens takes focus when it opens.
+  useEffect(() => {
+    if (showSources) document.querySelector<HTMLElement>("#sources h2")?.focus({ preventScroll: true });
+  }, [showSources]);
+
+  // Opening a panel moves focus into it; closing it returns focus to whatever opened it.
+  const opener = useRef<HTMLElement | null>(null);
+  const sideRef = useRef<HTMLElement>(null);
+  const panelKey = panel ? (panel.kind === "source" ? `source:${panel.sourceId}` : panel.kind) : null;
+  useEffect(() => {
+    if (!panelKey) return;
+    const h = sideRef.current?.querySelector<HTMLElement>("h2");
+    if (h) {
+      h.tabIndex = -1;
+      h.focus({ preventScroll: true });
+    }
+  }, [panelKey]);
+  const openPanel = (next: Panel) => {
+    if (!panel && document.activeElement instanceof HTMLElement) opener.current = document.activeElement;
+    setPanel(next);
+  };
+  function closePanel() {
+    setPanel(null);
+    const back = opener.current;
+    opener.current = null;
+    if (back?.isConnected) requestAnimationFrame(() => back.focus());
+    else input.current?.focus();
+  }
+
+  const escState = useRef({ panel, showSources, closePanel });
+  useEffect(() => {
+    escState.current = { panel, showSources, closePanel };
+  });
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape" && ctl.current) stop();
+      if (e.key !== "Escape" || e.defaultPrevented) return;
+      if (ctl.current) ctl.current.abort();
+      else if (escState.current.panel) escState.current.closePanel();
+      else if (escState.current.showSources) setShowSources(false);
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
@@ -188,7 +220,7 @@ export function Workspace({ project, initialSources, initialAnswers, mode }: Pro
   }
 
   const openCite = (c: Citation) => {
-    setPanel({ kind: "source", sourceId: c.sourceId, cite: c });
+    openPanel({ kind: "source", sourceId: c.sourceId, cite: c });
     setShowSources(false);
   };
 
@@ -199,12 +231,16 @@ export function Workspace({ project, initialSources, initialAnswers, mode }: Pro
 
   return (
     <div className={`ws${panel ? " has-panel" : ""}`}>
+      <a href="#q" className="skip">
+        Skip to the question box
+      </a>
       <header className="topbar">
         <Link href="/" className="wordmark" aria-label="Scribe, all projects">
           Scribe
         </Link>
         <div className="top-title">
           <h1>{project.title}</h1>
+          {project.sample && <span className="tag small">Fictional sources</span>}
         </div>
         <div className="top-actions">
           <button type="button" className="btn ghost small only-narrow" onClick={() => setShowSources((v) => !v)} aria-expanded={showSources} aria-controls="sources">
@@ -213,7 +249,7 @@ export function Workspace({ project, initialSources, initialAnswers, mode }: Pro
           <span className={`mode-badge ${mode}`} title={mode === "demo" ? "No API key set: Scribe quotes passages instead of writing" : "Answers are written by Claude"}>
             {mode === "demo" ? "Demo mode" : "Claude"}
           </span>
-          <button type="button" className={`btn small${panel?.kind === "report" ? "" : " ghost"}`} onClick={() => setPanel(panel?.kind === "report" ? null : { kind: "report" })} aria-pressed={panel?.kind === "report"}>
+          <button type="button" className={`btn small${panel?.kind === "report" ? "" : " ghost"}`} onClick={() => (panel?.kind === "report" ? closePanel() : openPanel({ kind: "report" }))} aria-pressed={panel?.kind === "report"}>
             <Icon name="report" /> Report <span className="count-pill num">{pinned.length}</span>
           </button>
         </div>
@@ -221,10 +257,10 @@ export function Workspace({ project, initialSources, initialAnswers, mode }: Pro
 
       <aside id="sources" className={`sources${showSources ? " open" : ""}`} aria-label="Sources">
         <div className="sources-head">
-          <h2>
+          <h2 tabIndex={-1}>
             Sources <span className="num muted">{sources.length}</span>
           </h2>
-          <button type="button" className="btn small" onClick={() => (setPanel({ kind: "add" }), setShowSources(false))}>
+          <button type="button" className="btn small" onClick={() => (openPanel({ kind: "add" }), setShowSources(false))}>
             <Icon name="plus" /> Add
           </button>
         </div>
@@ -237,7 +273,7 @@ export function Workspace({ project, initialSources, initialAnswers, mode }: Pro
               const active = panel?.kind === "source" && panel.sourceId === s.id;
               return (
                 <li key={s.id} className={active ? "active" : undefined}>
-                  <button type="button" className="source" onClick={() => (setPanel({ kind: "source", sourceId: s.id, cite: null }), setShowSources(false))} aria-current={active || undefined}>
+                  <button type="button" className="source" onClick={() => (openPanel({ kind: "source", sourceId: s.id, cite: null }), setShowSources(false))} aria-current={active || undefined}>
                     <span className="letter" aria-hidden>
                       {LETTERS[i]}
                     </span>
@@ -279,6 +315,9 @@ export function Workspace({ project, initialSources, initialAnswers, mode }: Pro
             stick.current = el.scrollHeight - el.scrollTop - el.clientHeight < 80;
           }}
         >
+          <p className="narrow-title" aria-hidden>
+            {project.title}
+          </p>
           {mode === "demo" && !demoDismissed && (
             <div className="demo-note" role="note">
               <p>
@@ -391,21 +430,21 @@ export function Workspace({ project, initialSources, initialAnswers, mode }: Pro
       </main>
 
       {panel && (
-        <aside className="side" aria-label={panel.kind === "report" ? "Report" : panel.kind === "add" ? "Add a source" : "Source"}>
-          {panel.kind === "source" && <SourceViewer source={viewing} letter={viewing ? letterFor(viewing.id) : null} cite={panel.cite} onClose={() => setPanel(null)} />}
+        <aside ref={sideRef} className="side" aria-label={panel.kind === "report" ? "Report" : panel.kind === "add" ? "Add a source" : "Source"}>
+          {panel.kind === "source" && <SourceViewer source={viewing} letter={viewing ? letterFor(viewing.id) : null} cite={panel.cite} onClose={closePanel} />}
           {panel.kind === "report" && (
             <ReportPanel
               projectId={project.id}
               pinned={pinned}
               onUnpin={(id) => void pin(id, false)}
               onJump={(id) => document.getElementById(`answer-${id}`)?.scrollIntoView({ behavior: "smooth", block: "start" })}
-              onClose={() => setPanel(null)}
+              onClose={closePanel}
             />
           )}
           {panel.kind === "add" && (
             <AddSource
               projectId={project.id}
-              onClose={() => setPanel(null)}
+              onClose={closePanel}
               onAdded={(s) => {
                 setSources((xs) => [...xs, s]);
                 setPanel({ kind: "source", sourceId: s.id, cite: null });
@@ -415,13 +454,23 @@ export function Workspace({ project, initialSources, initialAnswers, mode }: Pro
           )}
         </aside>
       )}
-      {showSources && <button type="button" className="scrim only-narrow" aria-label="Close sources" onClick={() => setShowSources(false)} />}
+      {showSources && <button type="button" className="scrim only-narrow" aria-label="Close sources" tabIndex={-1} onClick={() => setShowSources(false)} />}
+      {panel && <button type="button" className="scrim panel-scrim" aria-label="Close panel" tabIndex={-1} onClick={closePanel} />}
 
       <div className="vh" aria-live="polite" role="status">
         {announce}
       </div>
     </div>
   );
+}
+
+const noSubscribe = () => () => {};
+function readDemoNoteHidden(): boolean {
+  try {
+    return localStorage.getItem("scribe:demo-note") === "hidden";
+  } catch {
+    return false;
+  }
 }
 
 function summary(a: StoredAnswer): string {
