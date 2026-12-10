@@ -1,19 +1,24 @@
 import { NextResponse } from "next/server";
-import { createProject, createSampleProject, db, ensureSample, listProjects } from "@/lib/store";
+import { createProject, listProjects } from "@/lib/store";
 import { body, fail } from "@/lib/http";
+import { context, countWrite } from "@/lib/server";
 
 export const dynamic = "force-dynamic";
 
-export function GET() {
-  ensureSample(db());
-  return NextResponse.json(listProjects(db()));
+export async function GET() {
+  try {
+    const c = await context();
+    return NextResponse.json(await listProjects(c.d, c.ws));
+  } catch (e) {
+    return fail(e);
+  }
 }
 
 export async function POST(req: Request) {
   try {
-    const b = await body(req);
-    const p = b.sample === true ? createSampleProject(db()) : createProject(db(), b);
-    return NextResponse.json(p, { status: 201 });
+    const c = await context();
+    await countWrite(c);
+    return NextResponse.json(await createProject(c.d, c.ws, await body(req)), { status: 201 });
   } catch (e) {
     return fail(e);
   }
