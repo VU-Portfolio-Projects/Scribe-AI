@@ -1,11 +1,15 @@
 node_modules/
 .next/
-data/*.db*
 next-env.d.ts
 *.tsbuildinfo
+/test-results/
+/playwright-report/
+/data/
 
+# env files: never commit; .env.example is the template
+.env*
+!.env.example
 
-.env.local
-.env.development.local
-.env.test.local
-.env.production.local
+# vercel
+.vercel
+/screens/
