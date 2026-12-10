@@ -1,6 +1,6 @@
 # Scribe AI: answers you can check
 
-**Role:** product designer and engineer. **Platform:** web. **Stack:** Next.js, React, TypeScript, SQLite, the Claude API.
+**Role:** product designer and engineer. **Platform:** web. **Stack:** Next.js 16, React, TypeScript, Postgres (Neon) on Vercel, the Claude API.
 
 ## The problem
 
@@ -76,6 +76,25 @@ Without an API key, the app still works end to end: retrieval, quoting, verifica
 
 Answers, quotes and sources are set in Literata, a typeface designed for long reading on screens. Everything you click is set in Figtree. The split shows at a glance what is content and what is tool. The highlighter yellow (#FFE45C) is used only for cited passages and the report count, so yellow always means "this is the evidence".
 
+### A dark theme for long reading
+
+The highlighter rule carries into the dark theme, which follows the system setting. Evidence stays yellow with dark text on it; the stripes behind display type become a low underline so light letters never sit on yellow. Every colour pair is at least 6.6:1 in dark and 4.5:1 in light.
+
+![Dark theme](images/dark.png)
+
+### Making it safe to put on a public link
+
+The first version stored everything in one SQLite file and had no owner on any row, which is fine on a laptop and wrong on the internet: every visitor would have seen and edited everyone's projects. Moving to Vercel meant Postgres anyway, so I made ownership part of the data model.
+
+- **A workspace per browser, no accounts.** A random id in an http-only cookie names the workspace, and every query is scoped to it. Another browser asking for your project by id gets a 404, the same as a project that doesn't exist. Each new workspace gets its own copy of the sample, and a daily schedule deletes workspaces nobody has opened for a week.
+- **Limits that say what happened.** Questions, imports, writes and new workspaces are counted per workspace and per network in Postgres, with one atomic upsert per check so they hold across server instances. Claude mode adds a site-wide daily cap and refuses questions whose sources would cost too much to send. When a limit is reached the message names it and says how long to wait.
+- **Stop still means stop on serverless.** The answer streams as server-sent events from a Vercel Function. A disconnect reaches the function as a cancelled request (opted in per route) or a cancelled stream, either of which stops the engine, and the save runs after the response so the partial answer isn't lost. Unit tests cover both paths.
+- **The import guard closes its known gap.** Web import already refused private addresses after DNS and on every redirect. It now also refuses them at connection time, so a name that changes its answer between the check and the fetch doesn't get through, and it stops reading at 2 MB instead of downloading first and checking after.
+
+### Panels you can leave with the keyboard
+
+On narrower screens the source viewer, report and add-source panels cover the conversation. They now take focus when they open, close on Esc (after Esc stops a running answer) and hand focus back to the citation or button that opened them.
+
 ## What I'd do next
 
 - **Claims, not just passages.** Show which sentence of a written answer each citation supports, and mark sentences that have no citation.
@@ -85,5 +104,5 @@ Answers, quotes and sources are set in Literata, a typeface designed for long re
 ## Results
 
 - Every quote in every demo answer is the source's text, character for character, which is tested for every suggested question.
-- 44 automated tests, including the Claude path against a scripted stream with a misplaced and an invented citation.
-- Works with a keyboard (Enter to ask, Esc to stop), announces when answers are ready, and works on a phone, with sources and the source viewer as drawers.
+- 60 unit tests and 13 browser tests, including the Claude path against a scripted stream with a misplaced and an invented citation, workspace isolation, the rate limits under concurrency, and Stop saving a partial answer.
+- Works with a keyboard (Enter to ask, Esc to stop or close a panel), announces when answers are ready, has light and dark themes, and works on a phone, with sources and the source viewer as drawers.
