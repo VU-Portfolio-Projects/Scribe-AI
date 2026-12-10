@@ -99,3 +99,5 @@ Nothing in Scribe needs more than Vercel Hobby: answers finish well within the f
 4. `npx vercel deploy --prod` once.
 5. `npx vercel domains add scribe-ai-research.vercel.app scribe-ai`.
 6. `npm run test:live` (the browser suite against the production URL). Check there is no `-git-main-` domain on the project.
+
+**Status, 11 December 2026:** steps 1 to 4 and 6 are done. Neon is migrated, the production deployment is live at the project's default address (`scribe-ai-sooty.vercel.app`) in demo mode, and the 13 browser tests pass against it, including Stop saving a partial answer on Vercel Functions. Step 5 (attaching `scribe-ai-research.vercel.app`) is left to the coordinator. The project is not connected to Git.
