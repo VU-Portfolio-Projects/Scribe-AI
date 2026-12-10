@@ -55,6 +55,7 @@ export function apply(a: Pick<Answer, "blocks" | "disagreements">, e: StreamEven
 }
 
 export function friendlyError(err: unknown): string {
+  if (typeof err === "object" && err && "refusal" in err) return "Claude declined to answer this question. Try rephrasing it.";
   const status = typeof err === "object" && err && "status" in err ? Number((err as { status: unknown }).status) : 0;
   if (status === 401) return "The Anthropic API key was rejected. Check ANTHROPIC_API_KEY.";
   if (status === 429) return "Claude is rate limited right now. Wait a moment and ask again.";

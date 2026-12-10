@@ -4,7 +4,8 @@ import { sentences } from "./text";
 import type { Engine, Source } from "./types";
 import { verifyCitation } from "./verify";
 
-export const MODEL = process.env.SCRIBE_MODEL ?? "claude-sonnet-5-5";
+/** Model for Claude mode. Read per request so it can be changed without a rebuild. */
+export const model = () => process.env.SCRIBE_MODEL?.trim() || "claude-sonnet-5-5";
 
 const SYSTEM = `You are Scribe, a research assistant. Answer the user's question using ONLY the documents provided.
 
@@ -28,8 +29,10 @@ export function claudeEngine(apiKey: string, client: Pick<Anthropic, "messages">
       yield { type: "step", label: `Sending ${sources.length} source${sources.length === 1 ? "" : "s"} to Claude` };
       const stream = client.messages.stream(
         {
-          model: MODEL,
-          max_tokens: 1500,
+          model: model(),
+          // A short answer with citations. Low effort keeps the public demo quick and cheap; thinking stays adaptive.
+          max_tokens: 4096,
+          output_config: { effort: "low" },
           system: SYSTEM,
           messages: [
             {
@@ -51,8 +54,10 @@ export function claudeEngine(apiKey: string, client: Pick<Anthropic, "messages">
       );
       yield { type: "step", label: "Writing the answer" };
       const cited: Array<{ source: Source; start: number; end: number }> = [];
+      let stopReason: string | null = null;
       for await (const ev of stream) {
         if (ev.type === "content_block_start" && ev.content_block.type === "text") yield { type: "block", kind: "prose" };
+        if (ev.type === "message_delta") stopReason = ev.delta.stop_reason ?? stopReason;
         if (ev.type !== "content_block_delta") continue;
         if (ev.delta.type === "text_delta") yield { type: "text", text: ev.delta.text };
         if (ev.delta.type === "citations_delta" && ev.delta.citation.type === "char_location") {
@@ -64,6 +69,7 @@ export function claudeEngine(apiKey: string, client: Pick<Anthropic, "messages">
           yield { type: "citation", citation: checked };
         }
       }
+      if (stopReason === "refusal") throw Object.assign(new Error("refused"), { refusal: true });
       yield { type: "step", label: "Checking whether the sources agree" };
       // Figures in the sentences Claude cited, compared across sources.
       const figs = cited.flatMap(({ source, start, end }) =>
